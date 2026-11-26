@@ -1,0 +1,145 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>BlockLab · 文件块设备调度对照</title>
+  <meta name="description" content="用文件模拟块设备，分解提交、排队、设备处理与完成时间，对照 FIFO、Deadline、Flush 优先和顺序攒批调度器。" />
+  <style>__BLOCKLAB_CSS__</style>
+</head>
+<body>
+  <div class="page">
+    <header class="hero">
+      <div>
+        <p class="eyebrow">Block device scheduler replay · deterministic trace</p>
+        <h1>长尾是刷盘，还是长队列？</h1>
+        <p class="lede">
+          一个普通文件被当作固定块大小的块设备；顺序读、随机写和主动 <code>fsync</code> 刷盘是独立操作。
+          同一工作负载分别重放到四种调度器，记录提交、派发、设备处理、设备完成和最终完成时间。
+        </p>
+      </div>
+      <div class="hero-meta" id="runMeta"></div>
+    </header>
+
+    <section class="controls" aria-label="全局筛选与调度器切换">
+      <div class="control-group">
+        <span class="control-label">工作负载</span>
+        <div class="segmented" id="scenarioButtons" role="tablist" aria-label="工作负载"></div>
+      </div>
+      <div class="control-group">
+        <span class="control-label">详情调度器</span>
+        <div class="segmented" id="schedulerButtons" aria-label="调度器"></div>
+        <select id="schedulerSelect" aria-label="选择调度器">
+          <option value="fifo">FIFO / noop</option>
+          <option value="deadline">mq-deadline 风格</option>
+          <option value="flush_first">Flush 优先</option>
+          <option value="seq_batch">顺序攒批 / 吞吐优先</option>
+        </select>
+      </div>
+      <div class="spacer"></div>
+      <button class="btn" id="themeToggle" type="button" aria-pressed="false">☾ 深色</button>
+    </section>
+
+    <section class="grid kpi-grid" id="kpis" aria-label="关键指标"></section>
+
+    <section class="grid insight-grid">
+      <article class="card insight" id="verdictCard" aria-label="结论"></article>
+      <article class="card" id="tradeoffCard" aria-label="调度器速览"></article>
+    </section>
+
+    <section class="grid chart-grid">
+      <article class="card">
+        <div class="section-head">
+          <div>
+            <h2>Flush 尾延迟对照</h2>
+            <p>同一 trace；p95/p99 均为提交到完成的端到端虚拟毫秒。</p>
+          </div>
+        </div>
+        <div class="chart-wrap" id="flushChart"></div>
+        <div class="legend" id="flushLegend"></div>
+      </article>
+
+      <article class="card">
+        <div class="section-head">
+          <div>
+            <h2>顺序吞吐对照</h2>
+            <p>批次中位数反映顺序流交付；设备口径只除以顺序读服务时间。</p>
+          </div>
+        </div>
+        <div class="chart-wrap" id="seqChart"></div>
+        <div class="legend" id="seqLegend"></div>
+      </article>
+
+      <article class="card">
+        <div class="section-head">
+          <div>
+            <h2>队列深度对照</h2>
+            <p>平均深度 = 总排队等待 ms·op / makespan；最大深度来自提交/派发事件扫描。</p>
+          </div>
+        </div>
+        <div class="chart-wrap" id="queueChart"></div>
+        <div class="legend" id="queueLegend"></div>
+      </article>
+
+      <article class="card">
+        <div class="section-head">
+          <div>
+            <h2>设备时间被谁占用</h2>
+            <p>单设备串行服务；条长按虚拟 ms，右侧为总繁忙率。</p>
+          </div>
+        </div>
+        <div id="deviceStack"></div>
+      </article>
+    </section>
+
+    <article class="card" style="margin-bottom:16px">
+      <div class="section-head">
+        <div>
+          <h2>相同工作负载的完整指标表</h2>
+          <p>点击任意行切换下方长尾时间线和批次下钻。表格也是图表的无障碍等价视图。</p>
+        </div>
+      </div>
+      <div class="table-wrap">
+        <table id="comparisonTable"></table>
+      </div>
+    </article>
+
+    <section class="grid two-col">
+      <div>
+        <article class="card" style="margin-bottom:16px">
+          <div id="histogram"></div>
+        </article>
+        <article class="card">
+          <div id="timeline"></div>
+        </article>
+      </div>
+      <aside class="card drill" id="drill" aria-live="polite" aria-label="长尾和批次下钻"></aside>
+    </section>
+
+    <article class="card">
+      <div class="section-head">
+        <div>
+          <h2>模型、文件设备与复现方式</h2>
+          <p>时间轴是确定性的虚拟设备时钟；真实文件系统调用耗时单独记录为 <code>host_io_ms</code>。</p>
+        </div>
+      </div>
+      <div class="grid method-grid">
+        <div class="callout"><div class="icon">A</div><p><strong>文件即设备。</strong> 默认创建 128 MiB 文件，按 4 KiB block 寻址；顺序读使用 <code>pread</code>，随机写使用 <code>pwrite</code>，flush 使用 <code>fsync</code>。</p></div>
+        <div class="callout"><div class="icon">B</div><p><strong>四段时间。</strong> <code>submitted_ms → dispatched_ms</code> 为排队，<code>dispatched → device_end</code> 为设备处理，随后是极短完成回调，<code>complete - submit</code> 为总延迟。</p></div>
+        <div class="callout"><div class="icon">C</div><p><strong>同 trace 重放。</strong> 随机种子固定；每个调度器拿到深拷贝。调度重排会改变局部性惩罚，但不改变每个操作的基础服务随机数。</p></div>
+      </div>
+      <p class="footnote">重新生成报告：</p>
+      <div class="code-block">python -m blocklab.cli --device-file .blocklab/block-device.img --out results</div>
+    </article>
+  </div>
+
+  <noscript>
+    <div style="max-width:760px;margin:48px auto;padding:24px;font-family:system-ui,sans-serif">
+      此结果页的图表和批次下钻需要启用 JavaScript。完整数据仍可查看 <a href="report.json">report.json</a>。
+    </div>
+  </noscript>
+  <div id="tooltip" class="tooltip" role="tooltip"></div>
+  <script id="report-data" type="application/json">__BLOCKLAB_DATA__</script>
+  <script>__BLOCKLAB_APP_JS__</script>
+</body>
+</html>
